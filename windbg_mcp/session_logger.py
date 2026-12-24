@@ -15,7 +15,7 @@ import re
 import sys
 import threading
 import time
-from typing import Deque, List, Optional
+from typing import Deque, Iterable, Iterator, List, Optional
 
 # Strict 4-char kind-prefixed session IDs ('k' for KD, 'c' for CDB, e.g. 'ka0a', 'c3m9').
 SESSION_ID_PATTERN = re.compile(r"^[kc][a-z0-9]{3}$")
@@ -24,6 +24,185 @@ _DISK_LOG_LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} (?P<hms>\d{2}:\d{2}:\d{2}\.\d{3})) "
     r"\[(?P<sid>[^\]]+)\] \[(?P<tag>[^\]]*)\] (?P<body>.*)$"
 )
+
+_CTRL_BREAK_BORDER_RE = re.compile(r"^\*{20,}$")
+_OPTIONAL_LINE_PREFIX_RE = re.compile(
+    r"^(?:\d{2}:\d{2}:\d{2}\.\d{3}\s+)?(?:(?:\[.*\]\s*)?(?:\d+:[^>]*|l?kd)>\s*)?"
+)
+_CTRL_BREAK_MAX_BOX_LINES = 25
+_RELOAD_PROGRESS_DOTS_RE = re.compile(r"^\.{2,}$")
+_BLANK_OR_TS_ONLY_RE = re.compile(r"^(?:\d{2}:\d{2}:\d{2}\.\d{3})?\s*$")
+_KDNET_COLLAPSIBLE_RE = re.compile(
+    r"^(?:"
+    r"retry sending the same data packet\b"
+    r"|the transport connection between host kernel debugger and target windows seems to be lost\b"
+    r"|please try resync with target\b"
+    r"|waiting to reconnect\.*"
+    r"|waiting for reconnect\.*"
+    r"|trying to reconnect\.*"
+    r"|kdtarget:\s*refreshing kd connection\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_optional_prefix(line: str) -> str:
+    return _OPTIONAL_LINE_PREFIX_RE.sub("", line).strip()
+
+
+def _is_ctrl_break_box(box_lines: List[str]) -> bool:
+    """Return True iff *box_lines* (including top/bottom ``***...***`` borders) is
+    WinDbg/KD's boilerplate CTRL+C / CTRL+BREAK notice box."""
+    if len(box_lines) < 3:
+        return False
+    body = " ".join(
+        _strip_optional_prefix(ln).lstrip("*").rstrip("*").strip()
+        for ln in box_lines[1:-1]
+    ).lower()
+    body = " ".join(body.split())
+    if "fatal system error" in body or "bugcheck" in body:
+        return False
+    return (
+        "this is not a bug or a system crash" in body
+        and "you are seeing this message because you pressed" in body
+    )
+
+
+def _iter_without_ctrl_break_notice(line_iter: Iterable[str]) -> Iterator[str]:
+    """Streaming filter removing WinDbg/KD's CTRL+C / CTRL+BREAK boilerplate box with O(1) memory."""
+    buf: List[str] = []
+    for ln in line_iter:
+        s = _strip_optional_prefix(ln)
+        if not buf:
+            if _CTRL_BREAK_BORDER_RE.fullmatch(s):
+                buf.append(ln)
+            else:
+                yield ln
+            continue
+
+        if _CTRL_BREAK_BORDER_RE.fullmatch(s):
+            if len(buf) >= 2 and _is_ctrl_break_box(buf + [ln]):
+                buf.clear()
+                continue
+            # Not a CTRL+C box (e.g., Bugcheck Analysis): flush buffered lines and
+            # keep `ln` as a potential opening border for an immediately adjacent box.
+            yield from buf
+            buf = [ln]
+            continue
+
+        if (s and not s.startswith("*")) or len(buf) + 1 >= _CTRL_BREAK_MAX_BOX_LINES:
+            yield from buf
+            buf.clear()
+            yield ln
+            continue
+
+        buf.append(ln)
+
+    if buf:
+        yield from buf
+
+
+def strip_ctrl_break_notice(lines: List[str]) -> List[str]:
+    """Remove WinDbg/KD's boilerplate CTRL+C / CTRL+BREAK star-bordered notice box.
+
+    Preserves surrounding break context (e.g. ``Break instruction exception - code 80000003``,
+    ``nt!DbgBreakPointWithStatus:``, ``int 3``) as well as all real crash/bugcheck boxes.
+    """
+    if not lines:
+        return []
+    return list(_iter_without_ctrl_break_notice(lines))
+
+
+def _iter_without_reload_dots(line_iter: Iterable[str]) -> Iterator[str]:
+    """Drop pure ``.reload`` progress-dot lines (e.g. ``......``)."""
+    for ln in line_iter:
+        if _RELOAD_PROGRESS_DOTS_RE.fullmatch(_strip_optional_prefix(ln)):
+            continue
+        yield ln
+
+
+def _iter_collapse_kdnet_noise(line_iter: Iterable[str]) -> Iterator[str]:
+    """Collapse consecutive duplicate KDNET retry/reconnect lines into ``<line> (xN)``.
+
+    Never collapses non-KDNET lines (such as identical memory dump or stack lines).
+    Tolerates blank lines occurring between consecutive duplicates of the same KDNET line.
+    """
+    pending_line: Optional[str] = None
+    pending_key: Optional[str] = None
+    pending_count = 0
+    trailing_blank: Optional[str] = None
+
+    def _flush() -> Iterator[str]:
+        nonlocal pending_line, pending_key, pending_count, trailing_blank
+        if pending_line is not None:
+            if pending_count > 1:
+                yield f"{pending_line} (x{pending_count})"
+            else:
+                yield pending_line
+            pending_line = None
+            pending_key = None
+            pending_count = 0
+        if trailing_blank is not None:
+            yield trailing_blank
+            trailing_blank = None
+
+    for ln in line_iter:
+        if pending_key is not None and _BLANK_OR_TS_ONLY_RE.fullmatch(ln):
+            if trailing_blank is None:
+                trailing_blank = ln
+            continue
+
+        stripped = _strip_optional_prefix(ln)
+        if _KDNET_COLLAPSIBLE_RE.match(stripped):
+            key = stripped.lower()
+            if key == pending_key:
+                pending_count += 1
+                trailing_blank = None
+                continue
+            yield from _flush()
+            pending_line = ln
+            pending_key = key
+            pending_count = 1
+            continue
+
+        yield from _flush()
+        yield ln
+
+    yield from _flush()
+
+
+def _iter_collapse_blank_lines(line_iter: Iterable[str]) -> Iterator[str]:
+    """Collapse runs of multiple consecutive blank lines down to at most one."""
+    prev_blank = False
+    for ln in line_iter:
+        is_blank = bool(_BLANK_OR_TS_ONLY_RE.fullmatch(ln))
+        if is_blank:
+            if prev_blank:
+                continue
+            prev_blank = True
+        else:
+            prev_blank = False
+        yield ln
+
+
+def _iter_clean_debugger_output(line_iter: Iterable[str]) -> Iterator[str]:
+    """Streaming agent-facing output cleaner with O(1) bounded memory:
+    1. Strip WinDbg/KD CTRL+C / CTRL+BREAK boilerplate star boxes
+    2. Drop pure ``.reload`` progress-dot lines
+    3. Collapse consecutive duplicate KDNET retry/reconnect lines into ``(xN)``
+    4. Collapse multiple consecutive blank lines to at most one
+    """
+    stage1 = _iter_without_ctrl_break_notice(line_iter)
+    stage2 = _iter_without_reload_dots(stage1)
+    stage3 = _iter_collapse_kdnet_noise(stage2)
+    return _iter_collapse_blank_lines(stage3)
+
+
+def clean_debugger_output(lines: List[str]) -> List[str]:
+    """Clean debugger output lines for agent responses and in-memory history."""
+    if not lines:
+        return []
+    return list(_iter_clean_debugger_output(lines))
 
 
 def compact_log_line(ln: str, *, include_ts: bool = False) -> str:
@@ -225,9 +404,14 @@ def read_session_log_file(
     newest: Deque[str] = deque(maxlen=max(1, lines))
     for file_path in candidates:
         with open(file_path, encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                clean = raw_line.rstrip("\r\n")
-                out_line = compact_log_line(clean, include_ts=include_ts) if compact else clean
+            if compact:
+                stream: Iterable[str] = _iter_clean_debugger_output(
+                    compact_log_line(raw_line.rstrip("\r\n"), include_ts=include_ts)
+                    for raw_line in handle
+                )
+            else:
+                stream = (raw_line.rstrip("\r\n") for raw_line in handle)
+            for out_line in stream:
                 if needle is None or needle in out_line.lower():
                     if len(out_line) > MAX_LOG_LINE_CHARS:
                         out_line = out_line[:MAX_LOG_LINE_CHARS] + " ... [line truncated]"

@@ -44,6 +44,7 @@ KERNEL_CONNECTED_BANNERS = (
 
 _STARTUP_SUMMARY_PREFIXES = (
     "connected to target ",
+    "symbol search path is:",
     "product:",
     "edition build lab:",
     "kernel base =",

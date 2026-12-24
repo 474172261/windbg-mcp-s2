@@ -31,7 +31,7 @@ import uuid
 from typing import Callable, Dict, List, Optional
 
 from .history_buffer import DEFAULT_HISTORY_MAX_BYTES, EntryKind, SessionHistoryBuffer
-from .session_logger import SessionLogger
+from .session_logger import SessionLogger, clean_debugger_output
 
 MARKER_BASE = "COMMAND_COMPLETED_MARKER"
 TERMINATE_TIMEOUT = 10
@@ -1071,9 +1071,9 @@ class DebuggerSession:
             if timings is not None:
                 timings["ulog_read_ms"] = round((time.perf_counter() - t_ulog) * 1000.0, 2)
             if logged is not None:
-                return logged
+                return clean_debugger_output(logged)
             self._record_abandoned_log_marker(marker)
-        return pipe_output
+        return clean_debugger_output(pipe_output)
 
     # -- Unicode log content channel --------------------------------------
 
@@ -1214,6 +1214,7 @@ class DebuggerSession:
             pending = self._take_output()
         if self._abandon_marker():
             pending.extend(self._take_output())
+        pending = clean_debugger_output(pending)
         self._write_input(f"{command}\n", f"while sending '{command}'", "Failed to send command")
         self._target_running = True
 
@@ -1221,7 +1222,7 @@ class DebuggerSession:
         # or keep standard fast 0.5s confirm on interactive `g` (any queued break will be caught by wait_for_break).
         if not self._resume_took_effect():
             self._target_running = False
-            return pending + self._take_output()
+            return clean_debugger_output(pending + self._take_output())
 
         return pending + [
             f"Target running ('{command}'); wait_for_break or any command to break."
@@ -1243,7 +1244,7 @@ class DebuggerSession:
     def _break_in_and_resync(self) -> List[str]:
         if not self._still_running():
             self._target_running = False
-            return self._take_output()
+            return clean_debugger_output(self._take_output())
 
         self._deliver_break_signal(use_pipe_fallback=True)
         try:
@@ -1257,7 +1258,7 @@ class DebuggerSession:
                     "it may be wedged below the debugger's reach."
                 ) from None
         self._target_running = False
-        return self._take_output()
+        return clean_debugger_output(self._take_output())
 
     def _still_running(self, probe_timeout: float = BREAK_IN_PROBE_TIMEOUT) -> bool:
         try:
@@ -1345,6 +1346,7 @@ class DebuggerSession:
                 result = pipe_result
         else:
             result = pipe_result
+        result = clean_debugger_output(result)
         if not was_running and not result:
             return ["Target was already stopped; there was nothing to wait for."]
         return result

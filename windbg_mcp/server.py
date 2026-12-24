@@ -346,11 +346,16 @@ def create_windbg_server(
     # -- Tool Handlers --------------------------------------------------------
 
     def _session_header(managed: ManagedSession) -> str:
+        eff_sym = getattr(managed.debugger, "_explicit_sympath", None)
         if getattr(managed.debugger, "_local_symbol", False):
-            eff_sym = getattr(managed.debugger, "_explicit_sympath", None)
             sym_note = f"local-only ({eff_sym})"
+        elif eff_sym is not None:
+            sym_note = eff_sym
+        elif sympath is not None:
+            sym_note = sympath
         else:
-            sym_note = sympath if sympath is not None else "env"
+            env_sym = (os.environ.get("_NT_SYMBOL_PATH") or "").strip()
+            sym_note = f"env ({env_sym})" if env_sym else "env"
         bug_tag = " | BUGCHECK" if getattr(managed.debugger, "_bugcheck_detected", False) else ""
         return (
             f"session_id: {managed.session_id} | {managed.kind}/{managed.mode} | "
