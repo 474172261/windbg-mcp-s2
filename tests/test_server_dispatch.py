@@ -210,6 +210,21 @@ class TestServerDispatch(unittest.TestCase):
             path = get_local_dumps_path()
         self.assertEqual(path, expected_dir)
 
+    def test_main_handles_uvicorn_sigint_re_raise_without_keyboard_interrupt_traceback(self):
+        import signal
+        from unittest.mock import patch
+        from windbg_mcp import main as cli_main
+
+        async def fake_serve_http(**_kwargs):
+            # Reproduce uvicorn.Server.capture_signals() re-raising SIGINT right before returning
+            signal.raise_signal(signal.SIGINT)
+            await asyncio.sleep(0)
+
+        with patch("windbg_mcp.configure_server_logging"), \
+             patch("windbg_mcp.serve_http", side_effect=fake_serve_http):
+            # Must return cleanly without propagating KeyboardInterrupt or CancelledError
+            cli_main(["--no-log-dir"])
+
 
 if __name__ == "__main__":
     unittest.main()

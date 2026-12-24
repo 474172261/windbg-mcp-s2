@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 
 from .server import serve_http
-from .session_logger import configure_server_logging
+from .session_logger import configure_server_logging, server_log
 from .symbol_path import DEFAULT_SYMBOL_SERVER_URL, build_symbol_path
 
 __version__ = "2.0.0"
@@ -136,21 +137,24 @@ def main(argv=None) -> None:
         allow_network=not args.no_symbol_server,
     )
 
-    asyncio.run(
-        serve_http(
-            host=args.host,
-            port=args.port,
-            cdb_path=args.cdb_path,
-            kd_path=args.kd_path,
-            sympath=effective_sympath,
-            symbol_server=args.symbol_server,
-            symbol_server_enabled=not args.no_symbol_server,
-            auto_resume_on_idle=args.auto_resume_on_idle,
-            timeout=args.timeout,
-            verbose=args.verbose,
-            auto_dump_dir_symbols=auto_dump_dir_symbols,
-            log_dir=effective_log_dir,
-            session_idle_timeout=args.session_idle_timeout,
-            history_max_bytes=history_max_bytes,
+    try:
+        asyncio.run(
+            serve_http(
+                host=args.host,
+                port=args.port,
+                cdb_path=args.cdb_path,
+                kd_path=args.kd_path,
+                sympath=effective_sympath,
+                symbol_server=args.symbol_server,
+                symbol_server_enabled=not args.no_symbol_server,
+                auto_resume_on_idle=args.auto_resume_on_idle,
+                timeout=args.timeout,
+                verbose=args.verbose,
+                auto_dump_dir_symbols=auto_dump_dir_symbols,
+                log_dir=effective_log_dir,
+                session_idle_timeout=args.session_idle_timeout,
+                history_max_bytes=history_max_bytes,
+            )
         )
-    )
+    except KeyboardInterrupt:
+        server_log(logging.INFO, "SHUTDOWN", "Server stopped cleanly (Ctrl+C)")

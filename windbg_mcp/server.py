@@ -1101,4 +1101,7 @@ async def serve_http(
         app, host=host, port=port, log_level="info" if verbose else "warning"
     )
     server_instance = uvicorn.Server(config)
-    await server_instance.serve()
+    try:
+        await server_instance.serve()
+    finally:
+        manager.shutdown_all()

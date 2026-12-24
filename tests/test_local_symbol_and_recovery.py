@@ -687,6 +687,7 @@ class TestBugcheckRelease(unittest.TestCase):
         k_live._startup_banner_lines = [
             "ExtensionGallery ExtensionRepository: Implicit",
             "Connected to target 192.168.115.133 on port 50004 on local IP 192.168.115.130.",
+            "Symbol search path is: srv*C:\\test\\x64\\sym*https://msdl.microsoft.com/download/symbols",
             "Windows 10 Kernel Version 29716 MP (4 procs) Free x64",
             "Edition build lab: 29716.1001.amd64fre.rs_flight",
             "Kernel base = 0xfffff800`d1000000 PsLoadedModuleList = 0xfffff800`d1ee1c90",
@@ -708,7 +709,8 @@ class TestBugcheckRelease(unittest.TestCase):
         self.assertEqual(sent_cmds, [])
         self.assertFalse(k_live._capturing_startup_banner)
         self.assertEqual(k_live.startup_timings_ms["attached_already_stopped"], 0.0)
-        self.assertEqual(len(k_live.startup_summary_lines), 5)
+        self.assertEqual(len(k_live.startup_summary_lines), 6)
+        self.assertTrue(any("Symbol search path is:" in ln for ln in k_live.startup_summary_lines))
         self.assertTrue(any("Kernel Version 29716" in ln for ln in k_live.startup_summary_lines))
         self.assertFalse(any("ExtensionGallery" in ln for ln in k_live.startup_summary_lines))
 

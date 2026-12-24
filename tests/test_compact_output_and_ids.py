@@ -11,12 +11,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mcp.types import CallToolRequestParams
 from windbg_mcp.server import create_windbg_server
-from windbg_mcp.session_logger import SESSION_ID_PATTERN, SessionLogger, compact_log_line
+from windbg_mcp.session_logger import (
+    SESSION_ID_PATTERN,
+    SessionLogger,
+    clean_debugger_output,
+    compact_log_line,
+    read_session_log_file,
+    strip_ctrl_break_notice,
+)
 from windbg_mcp.session_manager import (
     SessionConflictError,
     SessionManager,
 )
 from tests.test_session_manager import FakeDebugger
+from tests.test_local_symbol_and_recovery import make_bare_real_debugger
 
 
 class FakeExecDebugger(FakeDebugger):
@@ -245,6 +253,199 @@ class TestCompactLineAndOutputFormats(unittest.TestCase):
             root.setLevel(old_level)
         self.assertEqual(len(records), 1)
         self.assertTrue(records[0].startswith("[ka0a] [CLOSED    ] ok"), records[0])
+
+    def test_strip_ctrl_break_notice_removes_boilerplate_and_preserves_context_and_bugcheck(self):
+        ctrl_c_box = [
+            "*******************************************************************************",
+            "*                                                                             *",
+            "*   You are seeing this message because you pressed either                    *",
+            "*       CTRL+C (if you run console kernel debugger) or,                       *",
+            "*       CTRL+BREAK (if you run GUI kernel debugger),                          *",
+            "*   on your debugger machine's keyboard.                                      *",
+            "*                                                                             *",
+            "*                   THIS IS NOT A BUG OR A SYSTEM CRASH                       *",
+            "*                                                                             *",
+            '* If you did not intend to break into the debugger, press the "g" key, then   *',
+            '* press the "Enter" key now.  This message might immediately reappear.  If it *',
+            '* does, press "g" and "Enter" again.                                          *',
+            "*                                                                             *",
+            "*******************************************************************************",
+        ]
+        bugcheck_box = [
+            "*******************************************************************************",
+            "*                                                                             *",
+            "*                        Bugcheck Analysis                                    *",
+            "*                                                                             *",
+            "*******************************************************************************",
+        ]
+
+        # Standard KD break-in output keeps exception + symbol + int 3, drops only boilerplate box
+        sample = [
+            "0: kd> Break instruction exception - code 80000003 (first chance)",
+            *ctrl_c_box,
+            "nt!DbgBreakPointWithStatus:",
+            "fffff802`76947d80 cc              int     3",
+        ]
+        self.assertEqual(
+            strip_ctrl_break_notice(sample),
+            [
+                "0: kd> Break instruction exception - code 80000003 (first chance)",
+                "nt!DbgBreakPointWithStatus:",
+                "fffff802`76947d80 cc              int     3",
+            ],
+        )
+
+        # Prompt-prefixed & timestamp-prefixed borders are also handled
+        prefixed = ["09:49:41.087 0: kd> " + ctrl_c_box[0]] + [
+            "09:49:41.087 " + ln for ln in ctrl_c_box[1:]
+        ] + ["09:49:41.087 nt!DbgBreakPointWithStatus:"]
+        self.assertEqual(
+            strip_ctrl_break_notice(prefixed),
+            ["09:49:41.087 nt!DbgBreakPointWithStatus:"],
+        )
+
+        # Bugcheck box immediately followed by CTRL+C box: preserve Bugcheck, drop CTRL+C
+        adjacent = bugcheck_box + ctrl_c_box + ["after"]
+        self.assertEqual(strip_ctrl_break_notice(adjacent), bugcheck_box + ["after"])
+
+        # Unclosed star border does not swallow trailing output
+        unclosed = [ctrl_c_box[0], ctrl_c_box[1], "actual output line"]
+        self.assertEqual(strip_ctrl_break_notice(unclosed), unclosed)
+
+    def test_runtime_break_paths_and_compact_log_strip_ctrl_break_notice(self):
+        tmp = tempfile.mkdtemp(prefix="wmp_strip_brk_")
+        try:
+            ctrl_c_sample = [
+                "0: kd> Break instruction exception - code 80000003 (first chance)",
+                "*******************************************************************************",
+                "*   You are seeing this message because you pressed either                    *",
+                "*                   THIS IS NOT A BUG OR A SYSTEM CRASH                       *",
+                "*******************************************************************************",
+                "nt!DbgBreakPointWithStatus:",
+                "fffff802`76947d80 cc              int     3",
+            ]
+            expected_clean = [
+                "0: kd> Break instruction exception - code 80000003 (first chance)",
+                "nt!DbgBreakPointWithStatus:",
+                "fffff802`76947d80 cc              int     3",
+            ]
+
+            # 1. _break_in_and_resync()
+            dbg = make_bare_real_debugger(tmp)
+            dbg._target_running = True
+            dbg._still_running = lambda probe_timeout=2.0: True
+            dbg._deliver_break_signal = lambda use_pipe_fallback=True: ["CTRL_BREAK_EVENT"]
+            def fake_wait_brk(timeout=None):
+                with dbg.lock:
+                    dbg.output_lines = list(ctrl_c_sample)
+            dbg._wait_for_prompt = fake_wait_brk
+            self.assertEqual(dbg._break_in_and_resync(), expected_clean)
+
+            # 2. _wait_for_break_locked()
+            dbg._target_running = True
+            def fake_write_wait(text, doing, failure):
+                with dbg.lock:
+                    dbg.output_lines = list(ctrl_c_sample)
+                    dbg._expected_marker = None
+                    dbg.ready_event.set()
+            dbg._write_input = fake_write_wait
+            self.assertEqual(dbg._wait_for_break_locked(timeout=2), expected_clean)
+
+            # 3. _resume_target() hitting queued break-in immediately
+            dbg._target_running = False
+            dbg._write_input = lambda text, doing, failure: None
+            def fake_not_took_effect():
+                with dbg.lock:
+                    dbg.output_lines = list(ctrl_c_sample)
+                return False
+            dbg._resume_took_effect = fake_not_took_effect
+            self.assertEqual(dbg._resume_target("g"), expected_clean)
+
+            # 4. read_session_log_file: compact strips box & avoids grep="bug" false match, raw keeps verbatim
+            sl = SessionLogger("ks3d", log_dir=tmp)
+            for ln in ctrl_c_sample:
+                sl.log_raw_pipe_line(ln, also_file=True)
+            sl.close()
+
+            _, compact_lines = read_session_log_file(tmp, "ks3d", compact=True)
+            self.assertEqual(compact_lines, expected_clean)
+            _, compact_grep_bug = read_session_log_file(tmp, "ks3d", compact=True, grep="bug")
+            self.assertEqual(compact_grep_bug, [])
+            _, raw_lines = read_session_log_file(tmp, "ks3d", compact=False)
+            self.assertTrue(any("THIS IS NOT A BUG OR A SYSTEM CRASH" in ln for ln in raw_lines))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_clean_debugger_output_collapses_kdnet_noise_reload_dots_and_blank_lines(self):
+        raw = [
+            "Loading Kernel Symbols",
+            "...............................................................",
+            "0: kd> ........................",
+            "",
+            "",
+            "",
+            "Retry sending the same data packet for 64 times.",
+            "Retry sending the same data packet for 64 times.",
+            "Retry sending the same data packet for 64 times.",
+            "Waiting to reconnect...",
+            "",
+            "Waiting to reconnect...",
+            "Waiting to reconnect...",
+            "",
+            "",
+            "KDTARGET: Refreshing KD connection",
+            "KDTARGET: Refreshing KD connection",
+            # Identical non-KDNET lines (e.g. memory dump with dots in ASCII column) must NEVER be dropped or collapsed
+            "ffffa120`3d1762f0  00 00 00 00 00 00 00 00-00 00 00 00 00 00 00 00  ................",
+            "ffffa120`3d1762f0  00 00 00 00 00 00 00 00-00 00 00 00 00 00 00 00  ................",
+            "Single occurrence line:",
+            "Waiting to reconnect...",
+            "nt!NtClose:",
+        ]
+        cleaned = clean_debugger_output(raw)
+        self.assertEqual(
+            cleaned,
+            [
+                "Loading Kernel Symbols",
+                "",
+                "Retry sending the same data packet for 64 times. (x3)",
+                "Waiting to reconnect... (x3)",
+                "",
+                "KDTARGET: Refreshing KD connection (x2)",
+                "ffffa120`3d1762f0  00 00 00 00 00 00 00 00-00 00 00 00 00 00 00 00  ................",
+                "ffffa120`3d1762f0  00 00 00 00 00 00 00 00-00 00 00 00 00 00 00 00  ................",
+                "Single occurrence line:",
+                "Waiting to reconnect...",
+                "nt!NtClose:",
+            ],
+        )
+
+        # Compact log reading with include_ts=True also collapses KDNET noise & blank lines while raw keeps verbatim
+        tmp = tempfile.mkdtemp(prefix="wmp_kdnet_clean_")
+        try:
+            sl = SessionLogger("k9z1", log_dir=tmp)
+            for ln in [
+                "...............................................................",
+                "Waiting to reconnect...",
+                "Waiting to reconnect...",
+                "Waiting to reconnect...",
+                "",
+                "",
+                "Kernel Debugger connection established.",
+            ]:
+                sl.log_raw_pipe_line(ln, also_file=True)
+            sl.close()
+
+            _, compact_ts = read_session_log_file(tmp, "k9z1", compact=True, include_ts=True)
+            self.assertEqual(len(compact_ts), 3)
+            self.assertTrue(compact_ts[0].endswith("Waiting to reconnect... (x3)"), compact_ts)
+            self.assertRegex(compact_ts[1], r"^\d{2}:\d{2}:\d{2}\.\d{3}\s*$")
+            self.assertTrue(compact_ts[2].endswith("Kernel Debugger connection established."))
+
+            _, raw_all = read_session_log_file(tmp, "k9z1", compact=False)
+            self.assertEqual(len(raw_all), 7)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
